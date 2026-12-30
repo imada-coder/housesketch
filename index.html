@@ -21,7 +21,7 @@ details label{min-height:32px}summary{cursor:pointer;min-height:36px;line-height
 <header><button id="play">Start audio and play</button><button id="stop">Stop</button>
 <label>Key <select id="key"></select><select id="scale" aria-label="Scale"></select></label><label>Swing <input id="swing" type="range" min="0" max=".6" step=".05"></label>
 <label>BPM <input id="bpm" type="number" min="60" max="180"></label>
-<label>Pump <input id="pump" type="range" min="0" max="1" step=".05"></label>
+<label>Sidechain amount <input id="pump" type="range" min="0" max="1" step=".05"></label>
 <button id="song">Loop patterns</button><label>Solo <select id="solo"><option value="">Off</option><option value="drums">All drums and percussion</option></select></label><button id="wipe">Wipe all</button><button id="undo">Undo</button><button id="save">Save</button><button id="load">Open saved</button><button id="wav">Export WAV</button><button id="midi">Export MIDI</button><output id="msg"></output></header>
 <nav id="tabs"></nav>
 <div id="mix" class="row"></div>
@@ -47,7 +47,7 @@ if(i==2)return new Tone.PolySynth(Tone.Synth,{oscillator:{type:'fatsawtooth',cou
 return new Tone.PolySynth(Tone.FMSynth,{harmonicity:1,modulationIndex:2.2,envelope:{attack:.005,decay:1.2,sustain:.2,release:.8},modulationEnvelope:{attack:.002,decay:.5,sustain:.1,release:.5}})}
 const [,type,attack,decay,sustain,release,baseFrequency,octaves,Q,portamento]=SYN[id][i];
 return new Tone.MonoSynth({portamento,oscillator:{type},envelope:{attack,decay,sustain,release},filter:{Q},filterEnvelope:{attack,decay,sustain:.4,release,baseFrequency,octaves}})}
-function upgrade(s){for(const t of Object.values(s.t)){t.bars||=1;t.preset||=0;t.auto||={}}}
+function upgrade(s){s.rev||={vol:0,len:1.8,mute:false};for(const [id,t] of Object.entries(s.t)){t.sc??=true;t.send??={clap:25,chords:35}[id]||0;t.bars||=1;t.preset||=0;t.auto||={}}}
 const toVal={freq:v=>20*900**v,vol:v=>v*46-40};
 function setBars(t,bars){const old=t.bars*16,end=bars*16;
 if(end>old){const fresh=t.steps?!t.steps.slice(old).some(x=>x):!t.notes.some(e=>e.s>=old);
@@ -72,16 +72,19 @@ const soft=(len,dec)=>{let prev=0;return shot(len,t=>{const x=noise(),v=(x-prev)
 const kit={kick:[kick(.45,48,130,.16,.4),kick(.8,40,90,.3,.1),kick(.3,55,200,.09,1)],
 clap:[clap(.35,.07,.25),clap(.2,.03,.5),clap(.7,.18,.2)],
 hat:[metal(.09,.018),soft(.12,.025),metal(.04,.007)],open:[metal(.4,.11),soft(.45,.13),metal(.9,.28)]};
-const room=sr=>shot(1.8,t=>noise()*Math.exp(-t/.4)*.5,sr);
+const room=(sr,len)=>shot(len,t=>noise()*Math.exp(-t*4.5/len)*.5,sr);
 const hz=m=>440*2**((m-69)/12);
 const keep=()=>{hist.push(JSON.stringify(song));if(hist.length>50)hist.shift()};
-function build(){const out=new Tone.Limiter(-1).toDestination(),x={tr:{}};
+function build(){const out=new Tone.Limiter(-1).toDestination(),x={tr:{},bus:new Tone.Gain(1),out,ret:new Tone.Volume().connect(out)};
 for(const id of ids){const f=new Tone.Filter(1000,'lowpass'),duck=new Tone.Gain(1),ch=new Tone.Volume();f.chain(duck,ch,out);let v;
-const send={clap:.25,chords:.35}[id];if(send){const g=new Tone.Gain(send);ch.connect(g);g.chain(new Tone.Convolver(room(Tone.context.sampleRate)),out)}
-x.tr[id]={v,f,duck,ch}}return x}
+const send=new Tone.Gain(0);ch.connect(send);send.connect(x.bus);
+x.tr[id]={v,f,duck,ch,send}}return x}
 let solo='';
 const silent=id=>song.t[id].mute||(solo&&!(solo=='drums'?song.t[id].steps:solo==id));
-function apply(x,now){
+function apply(x,now){const r=song.rev;
+if(x.len!==r.len){if(x.conv){x.bus.disconnect();x.conv.dispose()}x.conv=new Tone.Convolver(room(Tone.context.sampleRate,r.len));x.bus.connect(x.conv);x.conv.connect(x.ret);x.len=r.len}
+x.ret.volume.value=r.mute?-100:r.vol;for(const id of ids)x.tr[id].send.gain.value=song.t[id].send/100;
+
 for(const id of ['bass','chords','lead']){const n=x.tr[id],key=song.t[id].preset+(piano?'p':'');if(n.key!=key){n.v&&n.v.dispose();n.v=voice(id).connect(n.f);n.key=key}}
 for(const id of ids){const t=song.t[id],n=x.tr[id],p=t.f[t.mode],flat=t.bypass;
 n.f.type=flat?'peaking':{hp:'highpass',pk:'peaking',lp:'lowpass'}[t.mode];
@@ -93,10 +96,10 @@ if(i%2)time+=song.swing*s16*.33;
 for(const id of on){const t=song.t[id],n=x.tr[id],end=t.bars*16,p=i%end;try{
 for(const k in t.auto){const v=t.auto[k][p];if(k=='freq')n.f.frequency.setTargetAtTime(v==null?t.f[t.mode].freq:toVal.freq(v),time,.015);else if(!silent(id))n.ch.volume.setTargetAtTime(v==null?t.vol:toVal.vol(v),time,.015)}
 if(t.steps){if(t.steps[p]){const src=new Tone.ToneBufferSource(own[id]||kit[id][t.preset]).connect(n.f);src.onended=()=>src.dispose();src.start(time);
-if(id=='kick'&&!t.mute)for(const o of ['bass','chords','lead']){const g=x.tr[o].duck.gain;g.cancelScheduledValues(time);g.setValueAtTime(1-song.pump,time);g.linearRampToValueAtTime(1,time+s16*3)}}}
+if(id=='kick'&&!t.mute)for(const o of ['bass','chords','lead'].filter(o=>song.t[o].sc)){const g=x.tr[o].duck.gain;g.cancelScheduledValues(time);g.setValueAtTime(1-song.pump,time);g.linearRampToValueAtTime(1,time+s16*3)}}}
 else{const h=t.notes.filter(e=>e.s==p);if(h.length){if(id!='chords')n.v.triggerAttackRelease(hz(h[0].p),Math.min(h[0].d,end-p)*s16*.9,time);else h.forEach(e=>n.v.triggerAttackRelease(hz(e.p),Math.min(e.d,end-p)*s16,time))}}}catch(err){$('msg').textContent=id+' error: '+err.message}}
 return true}
-function reset(){stop();if(live){for(const n of [live,au].filter(Boolean).flatMap(x=>Object.values(x.tr)))for(const k of [n.v,n.f,n.duck,n.ch])k&&k.dispose();live=au=null}}
+function reset(){stop();if(live){for(const n of [live,au].filter(Boolean).flatMap(x=>Object.values(x.tr)))for(const k of [n.v,n.f,n.duck,n.ch,n.send])k&&k.dispose();for(const x of [live,au])x&&[x.bus,x.conv,x.ret].forEach(k=>k.dispose());live=au=null}}
 async function loadPiano(){if(piano||song.t.chords.preset!=1)return;$('msg').textContent='Loading piano…';
 try{const names=['C3','Ds3','Fs3','A3','C4','Ds4','Fs4','A4','C5'],got={};
 await Promise.all(names.map(async n=>{const r=await fetch('https://tonejs.github.io/audio/salamander/'+n+'.mp3');if(!r.ok)throw 0;got[n.replace('s','#')]=await Tone.context.decodeAudioData(await r.arrayBuffer())}));
@@ -112,17 +115,19 @@ async function hear(id,ps){try{await Tone.start();await loadPiano();if(!au)au=bu
 if(t.steps){const src=new Tone.ToneBufferSource(own[id]||kit[id][t.preset]).connect(n.f);src.onended=()=>src.dispose();src.start()}
 else if(id=='chords')n.v.triggerAttackRelease(ps.map(hz),.5);else n.v.triggerAttackRelease(hz(ps[0]),.3)}catch(e){$('msg').textContent='Preview error: '+e.message}}
 function mark(i){document.querySelectorAll('.h').forEach(e=>e.classList.remove('h'));if(i<0)return;
-const t=song.t[cur];document.querySelectorAll(`#ed [data-s="${i%(t.bars*16)}"]`).forEach(e=>e.classList.add('h'));$('msg').textContent='Bar '+(Math.floor(i/16)+1)+'.'+(Math.floor(i%16/4)+1)}
+const t=song.t[cur];t&&document.querySelectorAll(`#ed [data-s="${i%(t.bars*16)}"]`).forEach(e=>e.classList.add('h'));$('msg').textContent='Bar '+(Math.floor(i/16)+1)+'.'+(Math.floor(i%16/4)+1)}
 function el(tag,props,parent){const e=Object.assign(document.createElement(tag),props);parent&&parent.append(e);return e}
 function render(){$('wipe').textContent=armed=='wipe'?'Tap to wipe all notes':'Wipe all';$('bpm').value=song.bpm;$('pump').value=song.pump;$('key').value=song.key;$('scale').value=song.scale;$('swing').value=song.swing;
-$('tabs').innerHTML='';ids.forEach(id=>el('button',{textContent:id,className:id==cur?'on':'',onclick(){cur=id;render()}},$('tabs')));
-const t=song.t[cur],m=$('mix'),f=t.f[t.mode];m.innerHTML='';
+$('tabs').innerHTML='';[...ids,'reverb'].forEach(id=>el('button',{textContent:id,className:id==cur?'on':'',onclick(){cur=id;render()}},$('tabs')));
+const t=song.t[cur],m=$('mix'),f=t&&t.f[t.mode];m.innerHTML='';
 const change=()=>{live&&apply(live)};
 const btn=(txt,on,fn)=>el('button',{textContent:txt,className:on?'on':'',onclick(){keep();fn();change();render()}},m);
 const slide=(name,obj,key,min,max,log)=>{const l=el('label',{},m),o=el('span',{}),r=el('input',{type:'range',min:log?Math.log10(min):min,max:log?Math.log10(max):max,step:log?.01:.1},l);
 l.prepend(name);l.append(o);r.value=log?Math.log10(obj[key]):obj[key];o.textContent=Math.round(obj[key]*10)/10;
 r.onpointerdown=r.onkeydown=keep;r.oninput=()=>{obj[key]=log?10**r.value:+r.value;o.textContent=Math.round(obj[key]*10)/10;change()}};
-slide('Volume',t,'vol',-40,6);btn('Mute',t.mute,()=>t.mute=!t.mute);
+if(!t){const r=song.rev;slide('Reverb level dB',r,'vol',-30,6);slide('Length seconds',r,'len',.5,5);btn('Mute reverb',r.mute,()=>r.mute=!r.mute);
+ids.forEach(id=>slide(id+' send %',song.t[id],'send',0,100));$('ed').innerHTML='';renderArr();return}
+slide('Volume',t,'vol',-40,6);slide('Reverb send %',t,'send',0,100);if(['bass','chords','lead'].includes(cur))btn('Sidechain',t.sc,()=>t.sc=!t.sc);btn('Mute',t.mute,()=>t.mute=!t.mute);
 [['hp','High-pass'],['pk','Peak'],['lp','Low-pass']].forEach(a=>btn(a[1],t.mode==a[0],()=>{t.mode=a[0];t.bypass=false}));
 btn('Bypass filter',t.bypass,()=>t.bypass=!t.bypass);
 slide('Frequency',f,'freq',20,18000,true);slide('Resonance Q',f,'q',.1,18);if(t.mode=='pk')slide('Gain dB',f,'gain',-18,18);
@@ -153,7 +158,8 @@ render()}},g);
 b.dataset.s=s;if(s%16==0)b.classList.add('bar');b.setAttribute('aria-label',(p??cur)+' step '+(s+1))}}
 drawLane(ed,t,cols);
 ed.scrollLeft=pos[0];ed.scrollTop=pos[1];
-const a=$('arr');a.innerHTML='';const ag=el('div',{className:'g'},a);ag.style.gridTemplateColumns=`68px repeat(${song.arr.length},110px)`;
+renderArr()}
+function renderArr(){const a=$('arr');a.innerHTML='';const ag=el('div',{className:'g'},a);ag.style.gridTemplateColumns=`68px repeat(${song.arr.length},110px)`;
 const cell=(txt,on,fn)=>{el('button',{textContent:txt,className:on?'on':'',onclick(){keep();fn();render()}},ag).style.width='110px'};
 el('span',{textContent:'Section'},ag);song.arr.forEach((s,i)=>cell(s.name+' '+s.bars,false,()=>s.bars=s.bars%16+4));
 ids.forEach(id=>{el('span',{textContent:id},ag);song.arr.forEach(s=>cell(s.on.includes(id)?'Playing':'',s.on.includes(id),()=>s.on=s.on.includes(id)?s.on.filter(x=>x!=id):[...s.on,id]))});
